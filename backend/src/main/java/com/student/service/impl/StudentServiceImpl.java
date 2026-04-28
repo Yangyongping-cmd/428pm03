@@ -1,7 +1,9 @@
 package com.student.service.impl;
 
+import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.student.common.PageQuery;
 import com.student.entity.ClassInfo;
@@ -13,6 +15,7 @@ import com.student.mapper.StudentMapper;
 import com.student.mapper.UserMapper;
 import com.student.service.StudentService;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -30,6 +33,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class StudentServiceImpl implements StudentService {
@@ -40,6 +44,8 @@ public class StudentServiceImpl implements StudentService {
     private final PasswordEncoder passwordEncoder;
 
     private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+    private static final int EXPORT_MAX_SIZE = 10000;
+    private static final String DEFAULT_STUDENT_PASSWORD = "123456";
 
     @Override
     public Page<Student> getPage(PageQuery pageQuery) {
@@ -74,23 +80,34 @@ public class StudentServiceImpl implements StudentService {
             }
         }
         
+        Student existing = studentMapper.selectOne(
+                new LambdaQueryWrapper<Student>()
+                        .eq(Student::getStudentNo, student.getStudentNo())
+                        .eq(Student::getDeleted, 0)
+        );
+        if (existing != null) {
+            throw new BusinessException("学号已存在：" + student.getStudentNo());
+        }
+        
         int result = studentMapper.insert(student);
         
         if (result > 0) {
-            User user = new User();
-            user.setUsername(student.getStudentNo());
-            user.setPassword(passwordEncoder.encode("123456"));
-            user.setRole("STUDENT");
-            user.setRelatedId(student.getId());
-            userMapper.insert(user);
-            
-            if (student.getClassId() != null) {
-                ClassInfo classInfo = classInfoMapper.selectById(student.getClassId());
-                if (classInfo != null) {
-                    classInfo.setStudentCount(classInfo.getStudentCount() + 1);
-                    classInfoMapper.updateById(classInfo);
-                }
+            User existingUser = userMapper.selectOne(
+                    new LambdaQueryWrapper<User>()
+                            .eq(User::getUsername, student.getStudentNo())
+            );
+            if (existingUser == null) {
+                User user = new User();
+                user.setUsername(student.getStudentNo());
+                user.setPassword(passwordEncoder.encode(DEFAULT_STUDENT_PASSWORD));
+                user.setRole("STUDENT");
+                user.setRelatedId(student.getId());
+                userMapper.insert(user);
+            } else {
+                log.warn("用户账号已存在，跳过创建: {}", student.getStudentNo());
             }
+            
+            incrementClassStudentCount(student.getClassId());
         }
         
         return result > 0;
@@ -117,21 +134,8 @@ public class StudentServiceImpl implements StudentService {
         int result = studentMapper.updateById(student);
         
         if (result > 0 && !oldClassId.equals(newClassId)) {
-            if (oldClassId != null) {
-                ClassInfo oldClass = classInfoMapper.selectById(oldClassId);
-                if (oldClass != null) {
-                    oldClass.setStudentCount(Math.max(0, oldClass.getStudentCount() - 1));
-                    classInfoMapper.updateById(oldClass);
-                }
-            }
-            
-            if (newClassId != null) {
-                ClassInfo newClass = classInfoMapper.selectById(newClassId);
-                if (newClass != null) {
-                    newClass.setStudentCount(newClass.getStudentCount() + 1);
-                    classInfoMapper.updateById(newClass);
-                }
-            }
+            decrementClassStudentCount(oldClassId);
+            incrementClassStudentCount(newClassId);
         }
         
         return result > 0;
@@ -152,13 +156,7 @@ public class StudentServiceImpl implements StudentService {
                     .eq(User::getRelatedId, id)
                     .eq(User::getRole, "STUDENT"));
             
-            if (student.getClassId() != null) {
-                ClassInfo classInfo = classInfoMapper.selectById(student.getClassId());
-                if (classInfo != null) {
-                    classInfo.setStudentCount(Math.max(0, classInfo.getStudentCount() - 1));
-                    classInfoMapper.updateById(classInfo);
-                }
-            }
+            decrementClassStudentCount(student.getClassId());
         }
         
         return result > 0;
@@ -167,10 +165,27 @@ public class StudentServiceImpl implements StudentService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean removeByIds(List<Long> ids) {
-        for (Long id : ids) {
-            removeById(id);
+        if (CollUtil.isEmpty(ids)) {
+            return true;
         }
-        return true;
+        
+        List<Student> students = studentMapper.selectList(
+                new LambdaQueryWrapper<Student>().in(Student::getId, ids)
+        );
+        
+        int result = studentMapper.deleteBatchIds(ids);
+        
+        if (result > 0) {
+            userMapper.delete(new LambdaQueryWrapper<User>()
+                    .in(User::getRelatedId, ids)
+                    .eq(User::getRole, "STUDENT"));
+            
+            for (Student student : students) {
+                decrementClassStudentCount(student.getClassId());
+            }
+        }
+        
+        return result > 0;
     }
 
     @Override
@@ -201,10 +216,17 @@ public class StudentServiceImpl implements StudentService {
 
     @Override
     public void exportList(HttpServletResponse response, PageQuery pageQuery) {
-        pageQuery.setPageNum(1);
-        pageQuery.setPageSize(Integer.MAX_VALUE);
-        Page<Student> page = getPage(pageQuery);
+        PageQuery exportQuery = new PageQuery();
+        exportQuery.setPageNum(1);
+        exportQuery.setPageSize(EXPORT_MAX_SIZE);
+        exportQuery.setKeyword(pageQuery.getKeyword());
+        
+        Page<Student> page = getPage(exportQuery);
         List<Student> list = page.getRecords();
+        
+        if (list.size() >= EXPORT_MAX_SIZE) {
+            log.warn("导出数据量达到上限，仅导出前 {} 条", EXPORT_MAX_SIZE);
+        }
         
         try (Workbook workbook = new XSSFWorkbook(); OutputStream out = response.getOutputStream()) {
             setResponseHeader(response, "学生信息列表.xlsx");
@@ -253,6 +275,7 @@ public class StudentServiceImpl implements StudentService {
     @Transactional(rollbackFor = Exception.class)
     public List<Student> importExcel(MultipartFile file) {
         List<Student> students = new ArrayList<>();
+        List<String> duplicateNos = new ArrayList<>();
         
         try (Workbook workbook = WorkbookFactory.create(file.getInputStream())) {
             Sheet sheet = workbook.getSheetAt(0);
@@ -263,6 +286,16 @@ public class StudentServiceImpl implements StudentService {
                 
                 String studentNo = getCellValue(row.getCell(0));
                 if (StrUtil.isBlank(studentNo)) continue;
+                
+                Student existing = studentMapper.selectOne(
+                        new LambdaQueryWrapper<Student>()
+                                .eq(Student::getStudentNo, studentNo)
+                                .eq(Student::getDeleted, 0)
+                );
+                if (existing != null) {
+                    duplicateNos.add(studentNo);
+                    continue;
+                }
                 
                 Student student = new Student();
                 student.setStudentNo(studentNo);
@@ -295,11 +328,35 @@ public class StudentServiceImpl implements StudentService {
                 save(student);
             }
             
+            if (!duplicateNos.isEmpty()) {
+                log.warn("导入时跳过重复学号: {}", duplicateNos);
+            }
+            
         } catch (IOException e) {
             throw new BusinessException("导入失败：" + e.getMessage());
         }
         
         return students;
+    }
+
+    private void incrementClassStudentCount(Long classId) {
+        if (classId == null) return;
+        
+        classInfoMapper.update(null,
+                new LambdaUpdateWrapper<ClassInfo>()
+                        .setSql("student_count = student_count + 1")
+                        .eq(ClassInfo::getId, classId)
+        );
+    }
+
+    private void decrementClassStudentCount(Long classId) {
+        if (classId == null) return;
+        
+        classInfoMapper.update(null,
+                new LambdaUpdateWrapper<ClassInfo>()
+                        .setSql("student_count = GREATEST(0, student_count - 1)")
+                        .eq(ClassInfo::getId, classId)
+        );
     }
 
     private void setResponseHeader(HttpServletResponse response, String fileName) {
